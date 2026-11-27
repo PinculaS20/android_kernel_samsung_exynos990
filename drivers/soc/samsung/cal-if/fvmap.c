@@ -6,6 +6,7 @@
 #include <linux/uaccess.h>
 #include <linux/kobject.h>
 #include <soc/samsung/cal-if.h>
+#include <soc/samsung/exynos9830-oc.h>
 
 #include "fvmap.h"
 #include "cmucal.h"
@@ -579,6 +580,159 @@ static const struct attribute_group asv_g_spec_grp = {
 #endif
 #endif /* CONFIG_SEC_FACTORY */
 
+#if IS_ENABLED(CONFIG_EXYNOS9830_OC)
+/*
+ * The FVMap carries one packed PLL divider word per level per PLL member, in
+ * pll_header.pms[].  Nothing else in the kernel reads or writes that array --
+ * fvmap_copy_from_sram() only dereferences plls->addr, to resolve the member to
+ * a cmucal clock id -- so its encoding is not documented anywhere in tree.
+ *
+ * It is inferred from the register it feeds: PLL_CON3, whose fields are
+ * S bits 2:0, P bits 13:8, M bits 25:16 (exynos9830/cmucal-sfr.c:3043-3047).
+ *
+ * Rather than trust that, prove it against the slot about to be overwritten:
+ * decode the stock word and check it reproduces the stock rate for that level.
+ * If it does not, the encoding is not what we think and no divider is written.
+ */
+static struct pll_header *fvmap_oc_pll0(void __iomem *sram_base,
+					volatile struct fvmap_header *fv,
+					const char *name)
+{
+	struct clocks *clks;
+
+	if (fv->num_of_pll != 1) {
+		pr_warn("fvmap: %s: %u PLL members, expected 1; not touching dividers\n",
+			name, fv->num_of_pll);
+		return NULL;
+	}
+
+	clks = sram_base + fv->o_members;
+
+	return sram_base + clks->addr[0];
+}
+
+static bool fvmap_oc_pms_proven(struct pll_header *plls, unsigned int level,
+				unsigned int stock_rate_khz, const char *name)
+{
+	unsigned int word, p, m, sdiv;
+	unsigned long hz, want, delta;
+
+	if (level >= plls->level) {
+		pr_warn("fvmap: %s: PLL has %u divider levels, cannot address %u\n",
+			name, plls->level, level);
+		return false;
+	}
+
+	word = plls->pms[level];
+	p = E9830_OC_PMS_P(word);
+	m = E9830_OC_PMS_M(word);
+	sdiv = E9830_OC_PMS_S(word);
+
+	if (!p || !m) {
+		pr_warn("fvmap: %s: stock divider word %#x at level %u decodes to P=%u M=%u; encoding unconfirmed, not writing\n",
+			name, word, level, p, m);
+		return false;
+	}
+
+	hz = (E9830_OC_FIN_HZ / p) * m >> sdiv;
+	want = (unsigned long)stock_rate_khz * 1000ul;
+	delta = hz > want ? hz - want : want - hz;
+
+	if (delta > want / 100) {
+		pr_warn("fvmap: %s: stock divider word %#x at level %u is P=%u M=%u S=%u = %lu Hz, but the level is %u kHz. Encoding unconfirmed, not writing dividers.\n",
+			name, word, level, p, m, sdiv, hz, stock_rate_khz);
+		return false;
+	}
+
+	pr_info("fvmap: %s: divider encoding confirmed at level %u: %#x = P=%u M=%u S=%u = %lu Hz vs %u kHz\n",
+		name, level, word, p, m, sdiv, hz, stock_rate_khz);
+
+	return true;
+}
+
+/*
+ * Apply the overclock interface's plan to one domain.  Rate and voltage go to
+ * both copies; the divider word only to SRAM, because fvmap_copy_from_sram()
+ * never copies the member/PLL area into the cached image.
+ */
+static void fvmap_oc_apply(void __iomem *sram_base,
+			   volatile struct fvmap_header *fv,
+			   struct rate_volt_header *new,
+			   struct rate_volt_header *old,
+			   const char *name)
+{
+	unsigned int rates[64], volts[64];
+	unsigned int out_rate[E9830_OC_MAX_LEVELS];
+	unsigned int out_volt[E9830_OC_MAX_LEVELS];
+	unsigned int out_pms[E9830_OC_MAX_LEVELS];
+	struct pll_header *plls = NULL;
+	unsigned int n, j;
+	bool want_pms = false;
+
+	n = fv->num_of_lv;
+	if (!n || n > ARRAY_SIZE(rates))
+		return;
+
+	for (j = 0; j < n; j++) {
+		rates[j] = new->table[j].rate;
+		volts[j] = new->table[j].volt;
+	}
+
+	memset(out_rate, 0, sizeof(out_rate));
+	memset(out_volt, 0, sizeof(out_volt));
+	memset(out_pms, 0, sizeof(out_pms));
+
+	n = exynos9830_oc_fvmap_plan(name, fv->dvfs_type, rates, volts, n,
+				     out_rate, out_volt, out_pms,
+				     E9830_OC_MAX_LEVELS);
+	if (!n)
+		return;
+
+	for (j = 0; j < n; j++)
+		if (out_pms[j])
+			want_pms = true;
+
+	if (want_pms) {
+		plls = fvmap_oc_pll0(sram_base, fv, name);
+
+		/*
+		 * Prove the encoding against level 0's own stock word before
+		 * writing any of them.  If it does not decode to level 0's
+		 * stock rate the format is not what we think, and a relabelled
+		 * level running stale dividers is worse than no overclock.
+		 */
+		if (!plls || !fvmap_oc_pms_proven(plls, 0, rates[0], name)) {
+			pr_warn("fvmap: %s: leaving the table alone -- a rate change without dividers would make the firmware run the old frequency under the new label\n",
+				name);
+			return;
+		}
+	}
+
+	for (j = 0; j < n; j++) {
+		if (!out_rate[j] || !out_volt[j])
+			break;
+
+		if (out_pms[j]) {
+			if (j >= plls->level) {
+				pr_warn("fvmap: %s: PLL has %u divider levels, cannot address %u; stopping here\n",
+					name, plls->level, j);
+				break;
+			}
+			plls->pms[j] = out_pms[j];
+		}
+
+		new->table[j].rate = out_rate[j];
+		new->table[j].volt = out_volt[j];
+		old->table[j].rate = out_rate[j];
+		old->table[j].volt = out_volt[j];
+
+		pr_info("fvmap: %s: level %u is now %u kHz at %u uV (was %u kHz at %u uV)%s\n",
+			name, j, out_rate[j], out_volt[j], rates[j], volts[j],
+			out_pms[j] ? ", dividers written" : "");
+	}
+}
+#endif /* CONFIG_EXYNOS9830_OC */
+
 static void fvmap_copy_from_sram(void __iomem *map_base, void __iomem *sram_base)
 {
 	volatile struct fvmap_header *fvmap_header, *header;
@@ -663,8 +817,253 @@ static void fvmap_copy_from_sram(void __iomem *map_base, void __iomem *sram_base
 					new->table[j].rate, new->table[j].volt,
 					volt_offset_percent);
 		}
+
+#if IS_ENABLED(CONFIG_EXYNOS9830_OC)
+		fvmap_oc_apply(sram_base, &fvmap_header[i],
+			       new, old, vclk->name);
+#endif
 	}
 }
+
+static int patch_fvmap(void __iomem *map_base, unsigned int dvfs_type, unsigned int rate, unsigned int volt)
+{
+	volatile struct fvmap_header *fvmap_header;
+	struct rate_volt_header *rvh;
+	bool exists = false;
+	int size, rest;
+	int i, j, k;
+	int ret = 0;
+
+	if (rate < 1)
+		return -1;
+
+	fvmap_header = map_base;
+	size = cmucal_get_list_size(ACPM_VCLK_TYPE);
+
+	if (volt > 10000)
+		if ((rest = volt % STEP_UV) != 0) 
+				volt += STEP_UV - rest;
+
+	for (i = 0; i < size; i++) {
+		if (fvmap_header[i].dvfs_type == dvfs_type) {
+			rvh = map_base + fvmap_header[i].o_ratevolt;
+
+			for (j = 0; j < fvmap_header[i].num_of_lv; j++) {
+				if (rvh->table[j].rate == rate) {
+					exists = true;
+					break;
+				}
+			}
+
+			if (exists) {
+				if (volt > 0) {
+					for (j = 0; j < fvmap_header[i].num_of_lv; j++) {
+						if (rvh->table[j].rate == rate) {
+							if (volt > 10000)
+								rvh->table[j].volt = volt;
+							else
+								rvh->table[j].volt += volt * STEP_UV;
+							break;
+						}
+					}
+				} else {
+					for (j = 0; j < fvmap_header[i].num_of_lv; j++) {
+						if (rvh->table[j].rate == rate) {
+							for (k = j; k < fvmap_header[i].num_of_lv - 1; k++) {
+								rvh->table[k].rate = rvh->table[k + 1].rate;
+								rvh->table[k].volt = rvh->table[k + 1].volt;
+							}
+							fvmap_header[i].num_of_lv--;
+							break;
+						}
+					}
+				}
+				ret = 1;
+			} else {
+				int insertPosition = -1;
+
+				for (j = 0; j < fvmap_header[i].num_of_lv; j++) {
+					if (rvh->table[j].rate < rate) {
+						insertPosition = j;
+						break;
+					}
+				}
+
+				if (insertPosition < 0)
+					insertPosition = fvmap_header[i].num_of_lv;
+
+				for (j = fvmap_header[i].num_of_lv; j > insertPosition; j--) {
+					rvh->table[j].rate = rvh->table[j - 1].rate;
+					rvh->table[j].volt = rvh->table[j - 1].volt;
+				}
+
+				rvh->table[insertPosition].rate = rate;
+				if (volt > 10000)
+					rvh->table[insertPosition].volt = volt;
+				else if (volt > 0)
+					rvh->table[insertPosition].volt += volt * STEP_UV;
+
+				fvmap_header[i].num_of_lv++;
+			}
+			break;
+		}
+	}
+
+	return ret;
+}
+
+int fvmap_patch(unsigned int dvfs_type, unsigned int rate, unsigned int volt)
+{
+	int ret;
+
+	ret = patch_fvmap(fvmap_base, dvfs_type, rate, volt);
+	if (ret == 1) {
+		ret = 0;
+		patch_fvmap(sram_fvmap_base, dvfs_type, rate, volt);
+	}
+
+	return ret;
+}
+
+/*
+ * show_patch() called a print_fvmap() that was never defined anywhere in the
+ * tree, and the attribute group holding show_patch() was never registered, so
+ * the whole /sys/.../fvmap/patch interface added with the earlier "CPU OC" work
+ * was dead code that LTO stripped.  Both halves are fixed here: this is the
+ * missing printer, and fvmap_init() now registers the group.
+ */
+static ssize_t fvmap_print_domain(char *buf, ssize_t len, int idx)
+{
+	volatile struct fvmap_header *fvmap_header = fvmap_base;
+	struct rate_volt_header *rvh;
+	struct vclk *vclk;
+	int j;
+
+	if (!fvmap_base)
+		return len;
+
+	if (idx < 0 || idx >= cmucal_get_list_size(ACPM_VCLK_TYPE))
+		return len;
+
+	vclk = cmucal_get_node(ACPM_VCLK_TYPE | idx);
+	if (!vclk)
+		return len;
+
+	rvh = fvmap_base + fvmap_header[idx].o_ratevolt;
+
+	/* Leave room for one more line plus the terminator before appending. */
+	if (len > PAGE_SIZE - 128)
+		return len;
+
+	len += snprintf(buf + len, PAGE_SIZE - len, "%s (dvfs_type %u, %u levels)\n",
+			vclk->name, fvmap_header[idx].dvfs_type,
+			fvmap_header[idx].num_of_lv);
+
+	for (j = 0; j < fvmap_header[idx].num_of_lv; j++) {
+		if (len > PAGE_SIZE - 64) {
+			len += snprintf(buf + len, PAGE_SIZE - len, "...\n");
+			break;
+		}
+		len += snprintf(buf + len, PAGE_SIZE - len, "\t%8u kHz  %7u uV\n",
+				rvh->table[j].rate, rvh->table[j].volt);
+	}
+
+	return len;
+}
+
+static int fvmap_domain_index_by_name(const char *name)
+{
+	struct vclk *vclk;
+	int i, size;
+
+	size = cmucal_get_list_size(ACPM_VCLK_TYPE);
+
+	for (i = 0; i < size; i++) {
+		vclk = cmucal_get_node(ACPM_VCLK_TYPE | i);
+		if (vclk && vclk->name && !strcmp(vclk->name, name))
+			return i;
+	}
+
+	return -1;
+}
+
+static ssize_t show_patch(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	static const char * const of_interest[] = {
+		"CPUCL0", "CPUCL1", "CPUCL2", "G3D", "MIF",
+	};
+	ssize_t len = 0;
+	int i, idx;
+
+	/*
+	 * A full dump of all sixteen ACPM domains does not fit in the one page
+	 * a sysfs read gets, so print the ones an overclock or undervolt
+	 * actually touches.  Everything else is in the boot log.
+	 */
+	for (i = 0; i < ARRAY_SIZE(of_interest); i++) {
+		idx = fvmap_domain_index_by_name(of_interest[i]);
+		if (idx >= 0)
+			len = fvmap_print_domain(buf, len, idx);
+	}
+
+	if (!len)
+		len = snprintf(buf, PAGE_SIZE, "fvmap not initialised\n");
+
+	return len;
+}
+
+static ssize_t store_patch(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	volatile struct fvmap_header *fvmap_header;
+	unsigned int dvfs, rate, volt = 0;
+	struct vclk *vclk;
+	char dvfs_name[63];
+	size_t ret;
+	int size;
+	int i;
+
+	if (sscanf(buf, "%s %u %u", dvfs_name, &rate, &volt) != 3 &&
+		sscanf(buf, "%u %u %u", &dvfs, &rate, &volt) != 3 &&
+		sscanf(buf, "%s:%u:%u", dvfs_name, &rate, &volt) != 3 &&
+		sscanf(buf, "%u:%u:%u", &dvfs, &rate, &volt) != 3)
+		return -EINVAL;
+
+	if (!dvfs) {
+		fvmap_header = fvmap_base;
+		size = cmucal_get_list_size(ACPM_VCLK_TYPE);
+
+		for (i = 0; i < size; i++) {
+			vclk = cmucal_get_node(ACPM_VCLK_TYPE | i);
+			if (vclk == NULL)
+				continue;
+			if (strstr(vclk->name, dvfs_name) != NULL) {
+				dvfs = fvmap_header[i].dvfs_type;
+				break;
+			}
+		}
+	}
+
+	if (!dvfs)
+		return -EINVAL;
+
+	ret = fvmap_patch(dvfs, rate, volt);
+	if (ret)
+		return ret;
+
+	return count;
+}
+
+static struct kobj_attribute patch =
+__ATTR(patch, 0644, show_patch, store_patch);
+
+static struct attribute *fvmap_attrs[] = {
+	&patch.attr,
+	NULL,
+};
+
+static const struct attribute_group fvmap_group = {
+	.attrs = fvmap_attrs,
+};
 
 int fvmap_init(void __iomem *sram_base)
 {
@@ -680,6 +1079,24 @@ int fvmap_init(void __iomem *sram_base)
 	sram_fvmap_base = sram_base;
 	pr_info("%s:fvmap initialize %p\n", __func__, sram_base);
 	fvmap_copy_from_sram(map_base, sram_base);
+
+	/*
+	 * Register the fvmap group.  The earlier "CPU OC" work added the
+	 * attribute and its store handler but never created the kobject, so
+	 * /sys/kernel/power/fvmap/patch did not exist at runtime.
+	 *
+	 * Writing "<domain> <rate_khz> <volt_uv>" changes an existing level's
+	 * voltage in both the cached copy and the SRAM the firmware reads.
+	 * That modify path is the only sound one in patch_fvmap(): its insert
+	 * path does not mirror into SRAM and does not extend the parallel
+	 * per-level arrays, so it must not be used.  See
+	 * Documentation/exynos9830-oc/01-prior-experiments.md.
+	 */
+	kobj = kobject_create_and_add("fvmap", power_kobj);
+	if (!kobj)
+		pr_err("Fail to create fvmap kobject\n");
+	else if (sysfs_create_group(kobj, &fvmap_group))
+		pr_err("Fail to create fvmap group\n");
 
 	/* percent margin for each doamin at runtime */
 	kobj = kobject_create_and_add("percent_margin", power_kobj);

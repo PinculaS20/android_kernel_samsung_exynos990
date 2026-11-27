@@ -80,6 +80,26 @@ config ACPM_DVFS
 	help
 	Support ACPM DVFS for Exynos SoC.
 
+config EXYNOS9830_OC
+	bool "Exynos 990 DVFS table override / overclock"
+	depends on SOC_EXYNOS9830 && CAL_IF && ECT && ACPM_DVFS
+	default n
+	help
+	  Override the ECT DVFS frequency table and the APM-SRAM FVMap
+	  voltage/PLL-divider table on Exynos 990, so the top OPP of the
+	  CPUCL2 (Mongoose M5) and G3D (Mali-G77) domains can be moved above
+	  the values the bootloader supplies.
+
+	  Levels are only ever replaced in place, never added, because the
+	  FVMap is a set of parallel arrays indexed by level.
+
+	  Voltages are extrapolated at boot from the top segment of the
+	  chip's own ASV-binned curve rather than hard-coded, and clamped to
+	  a configurable ceiling.
+
+	  This runs the SoC outside its rated operating points.  Read
+	  Documentation/exynos9830-oc/ before enabling it.  Say N if unsure.
+
 config EXYNOS_PM_DVS
 	bool "Enable Exynos dynamic voltage setting"
 	default n

@@ -1,4 +1,5 @@
 #include <soc/samsung/ect_parser.h>
+#include <soc/samsung/exynos9830-oc.h>
 
 #include <asm/uaccess.h>
 #include <asm/map.h>
@@ -178,6 +179,16 @@ static int ect_parse_dvfs_header(void *address, struct ect_info *info)
 			ret = -EINVAL;
 			goto err_parse_domain;
 		}
+
+		/*
+		 * Give the Exynos 990 overclock interface a chance to rewrite
+		 * this domain's top level before anything reads it.  The ECT
+		 * mapping is PAGE_KERNEL (ect_init_map_io()), so the edit is
+		 * seen by every later consumer: cal-if's vclk LUTs, the EMS
+		 * energy table and exynos-devfreq.  A no-op for domains it does
+		 * not own, and compiled out entirely without CONFIG_EXYNOS9830_OC.
+		 */
+		exynos9830_oc_ect_dvfs_override(ect_dvfs_domain);
 	}
 
 	info->block_handle = ect_dvfs_header;

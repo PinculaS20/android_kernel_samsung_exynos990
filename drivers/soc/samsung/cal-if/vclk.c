@@ -2,6 +2,7 @@
 #include <linux/kernel.h>
 #include <linux/io.h>
 #include <soc/samsung/ect_parser.h>
+#include <soc/samsung/exynos9830-oc.h>
 
 #include "cmucal.h"
 #include "vclk.h"
@@ -649,6 +650,8 @@ static void vclk_bind(void)
 			if (ret)
 				pr_err("ECT ASV [%s] not found %d\n",
 					vclk->name, ret);
+
+			exynos9830_oc_vclk_fixup(vclk->name, &vclk->max_freq);
 		}
 	}
 }

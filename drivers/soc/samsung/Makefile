@@ -28,6 +28,9 @@ obj-$(CONFIG_EXYNOS_SCI)	+= exynos-sci.o
 # ECT
 obj-$(CONFIG_ECT)               += ect_parser.o
 
+# Exynos 990 DVFS table override / overclock
+obj-$(CONFIG_EXYNOS9830_OC)	+= exynos9830-oc.o
+
 # USI_V2
 obj-$(CONFIG_USI_V2) += usi_v2.o
 

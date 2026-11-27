@@ -22,6 +22,36 @@ static LIST_HEAD(sec_pm_cpufreq_list);
 
 static unsigned long throttle_count;
 
+/*
+ * SMPL_WARN is the PMIC telling us the battery rail is sagging under load --
+ * the last warning before a brownout reset.  It is not a thermal policy and not
+ * a comfort setting, so it is left on by default.
+ *
+ * What is tunable is how violently it reacts.  The stock response is to drop
+ * straight to half the top OPP and then walk down one more level every 10 ms
+ * until the warning clears, which on an overclocked prime cluster means a
+ * collapse from the top to the bottom of the table in about a quarter of a
+ * second -- and, because Geekbench's single-core run lasts minutes, a score
+ * that reflects the floor rather than the ceiling.
+ *
+ *   smpl_throttle = 0  stop reacting to SMPL_WARN at all.  The droop does not
+ *                      go away; only the response does, so the failure mode
+ *                      becomes a reset under load instead of a slow phone.
+ *   smpl_soft     = 1  step down a single OPP per poll from wherever the
+ *                      cluster currently is, instead of halving.  Keeps the
+ *                      protection and lets it settle at the highest frequency
+ *                      the battery can actually support.
+ */
+static bool smpl_throttle = true;
+module_param(smpl_throttle, bool, 0644);
+MODULE_PARM_DESC(smpl_throttle,
+	"react to the PMIC's SMPL_WARN at all (default 1; 0 risks brownout resets)");
+
+static bool smpl_soft = true;
+module_param(smpl_soft, bool, 0644);
+MODULE_PARM_DESC(smpl_soft,
+	"step down one OPP per SMPL_WARN poll instead of halving the top frequency (default 1)");
+
 static int sec_pm_cpufreq_set_max_freq(struct sec_pm_cpufreq_dev *cpufreq_dev,
 				 unsigned int level)
 {
@@ -67,6 +97,12 @@ int sec_pm_cpufreq_throttle_by_one_step(void)
 
 	++throttle_count;
 
+	if (!smpl_throttle) {
+		pr_warn_once("%s: SMPL_WARN throttling disabled by parameter; the battery rail is sagging and nothing is reacting to it\n",
+			     __func__);
+		return throttle_count;
+	}
+
 	list_for_each_entry(cpufreq_dev, &sec_pm_cpufreq_list, node) {
 		if (!cpufreq_dev->policy || !cpufreq_dev->freq_table) {
 			pr_warn("%s: No cpufreq_dev\n", __func__);
@@ -77,9 +113,20 @@ int sec_pm_cpufreq_throttle_by_one_step(void)
 		if (!cpufreq_dev->policy->cpu)
 			continue;
 
-		freq = cpufreq_dev->freq_table[0].frequency / 2;
-		level = get_level(cpufreq_dev, freq);
-		level += throttle_count;
+		if (smpl_soft) {
+			/*
+			 * One level below wherever we are, which is what this
+			 * function's name has always claimed to do.  Each
+			 * further poll takes one more, so it converges on the
+			 * highest frequency the rail will hold rather than
+			 * overshooting to the floor.
+			 */
+			level = cpufreq_dev->cur_level + 1;
+		} else {
+			freq = cpufreq_dev->freq_table[0].frequency / 2;
+			level = get_level(cpufreq_dev, freq);
+			level += throttle_count;
+		}
 
 		if (level > cpufreq_dev->max_level)
 			level = cpufreq_dev->max_level;

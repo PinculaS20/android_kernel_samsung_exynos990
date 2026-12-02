@@ -52,6 +52,16 @@ struct cmucal_pll_table pll_shared0_rate_table[] = {
 };
 
 struct cmucal_pll_table pll_g3d_rate_table[] = {
+	/*
+	 * G3D overclock.  P=13 S=0 (fref 2.0 MHz) is the branch the stock
+	 * entries below already use, and every rate here is exact on it.
+	 */
+	PLL_RATE_MPS(1196000000, 184, 4, 0),
+	PLL_RATE_MPS(1144000000, 176, 4, 0),
+	PLL_RATE_MPS(1050000000, 525, 13, 0),
+	PLL_RATE_MPS(990000000, 495, 13, 0),
+	PLL_RATE_MPS(950000000, 475, 13, 0),
+	PLL_RATE_MPS(936000000, 144, 4, 0),
 	PLL_RATE_MPS(900000000, 450, 13, 0),
 	PLL_RATE_MPS(750000000, 375, 13, 0),
 	PLL_RATE_MPS(450000000, 450, 13, 1),

@@ -284,7 +284,11 @@ static struct pll_spec gpll0718X_spec = {
 	2*MHZ,		8*MHZ,
 	600*MHZ,	1200*MHZ,
 	9.5*MHZ,	1200*MHZ,
-	150,		0,
+	600,		0,	/* lock_time 150 -> 600: the lock counter counts fref
+				 * cycles and the register is pdiv*lock_time, so a P=4
+				 * rung only got 600 cycles at 6.5 MHz = 92 us, versus
+				 * 975 us for a P=13 rung.  Give the VCO room to settle
+				 * near the top of its range. */
 };
 
 struct pll_spec *pll_get_spec(struct cmucal_pll *pll)

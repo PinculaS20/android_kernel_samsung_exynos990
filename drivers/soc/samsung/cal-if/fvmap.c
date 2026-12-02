@@ -5,6 +5,9 @@
 #include <linux/debugfs.h>
 #include <linux/uaccess.h>
 #include <linux/kobject.h>
+#include <linux/moduleparam.h>
+#include <linux/suspend.h>
+#include <linux/notifier.h>
 #include <soc/samsung/cal-if.h>
 #include <soc/samsung/exynos9830-oc.h>
 
@@ -398,6 +401,78 @@ attr_percent(MARGIN_IVA, iva_margin);
 attr_percent(MARGIN_SCORE, score_margin);
 attr_percent(MARGIN_NPU, npu_margin);
 attr_percent(MARGIN_MFC, mfc_margin);
+
+static int boot_margin_big = 0;
+static int boot_margin_mid = 0;
+static int boot_margin_lit = 0;
+static int boot_margin_g3d = 0;
+module_param(boot_margin_big, int, 0444);
+MODULE_PARM_DESC(boot_margin_big, "CPUCL2 voltage margin in percent, applied at boot");
+module_param(boot_margin_mid, int, 0444);
+module_param(boot_margin_lit, int, 0444);
+module_param(boot_margin_g3d, int, 0444);
+
+static void apply_boot_margin(int margin_id, int percent)
+{
+	int vclk_id;
+
+	if (!percent)
+		return;
+
+	if (percent < -100 || percent > 100) {
+		pr_warn("fvmap: boot margin %d%% for id %d is out of range\n",
+			percent, margin_id);
+		return;
+	}
+
+	vclk_id = get_vclk_id_from_margin_id(margin_id);
+	if (vclk_id == -EINVAL) {
+		pr_warn("fvmap: no ACPM vclk carries margin id %d\n", margin_id);
+		return;
+	}
+
+	percent_margin_table[margin_id] = percent;
+	cal_dfs_set_volt_margin(vclk_id | ACPM_VCLK_TYPE, percent);
+	pr_info("fvmap: boot margin %+d%% applied to margin id %d (vclk %d)\n",
+		percent, margin_id, vclk_id);
+}
+
+/*
+ * ACPM does not keep a voltage margin across suspend.  Anything relying on
+ * one -- an overclocked top OPP in particular -- resumes at its unmargined
+ * ASV voltage and hangs on the first transition.  Re-apply on resume.
+ *
+ * The current table is replayed rather than the boot defaults, so a value a
+ * user set through percent_margin sysfs survives a screen-off too.
+ */
+static int fvmap_pm_notify(struct notifier_block *nb, unsigned long event,
+			   void *unused)
+{
+	int i;
+
+	if (event != PM_POST_SUSPEND)
+		return NOTIFY_DONE;
+
+	for (i = 0; i < MAX_MARGIN_ID; i++) {
+		int vclk_id;
+
+		if (!percent_margin_table[i])
+			continue;
+
+		vclk_id = get_vclk_id_from_margin_id(i);
+		if (vclk_id == -EINVAL)
+			continue;
+
+		cal_dfs_set_volt_margin(vclk_id | ACPM_VCLK_TYPE,
+					percent_margin_table[i]);
+	}
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block fvmap_pm_nb = {
+	.notifier_call = fvmap_pm_notify,
+};
 
 static struct attribute *percent_margin_attrs[] = {
 	&mif_margin_percent.attr,
@@ -1105,6 +1180,27 @@ int fvmap_init(void __iomem *sram_base)
 
 	if (sysfs_create_group(kobj, &percent_margin_group))
 		pr_err("Fail to create percent_margin group\n");
+
+	/*
+	 * Boot-time voltage margins.
+	 *
+	 * These go out over the same MARGIN_REQ IPC the percent_margin sysfs
+	 * files use, which is the only path ACPM accepts above the voltage the
+	 * FVMap itself will take.  Userspace cannot do this job: a manager app
+	 * applies its settings ~20 s after boot, and an overclocked top OPP
+	 * that depends on the margin has already hung the machine by then.
+	 *
+	 * A margin applies to the WHOLE curve for that domain, not just the
+	 * top rung, so every OPP runs this far over its ASV voltage.  That is
+	 * a wear and power cost, not a free win -- keep these at 0 unless a
+	 * specific overclock needs them.
+	 */
+	apply_boot_margin(MARGIN_BIG, boot_margin_big);
+	apply_boot_margin(MARGIN_MID, boot_margin_mid);
+	apply_boot_margin(MARGIN_LIT, boot_margin_lit);
+	apply_boot_margin(MARGIN_G3D, boot_margin_g3d);
+
+	register_pm_notifier(&fvmap_pm_nb);
 
 #ifdef CONFIG_SEC_FACTORY
 #ifdef CONFIG_SOC_EXYNOS9830

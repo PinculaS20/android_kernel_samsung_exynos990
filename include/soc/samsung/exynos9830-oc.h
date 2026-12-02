@@ -49,6 +49,17 @@
 /* FIN for every PLL on this SoC: cal-if/ra.h:42 FIN_HZ_26M. */
 #define E9830_OC_FIN_HZ		26000000UL
 
+/* ACPM DVFS index of CPUCL2 (see acpm_dvfs_exynos9830.h: MIF is 0, G3D is 10). */
+#define E9830_OC_ACPM_CPUCL2	4u
+
+/*
+ * Non-zero means: @rate_khz is the CPUCL2 overclock, and ACPM must be asked
+ * for the returned (lower) rate instead, because it refuses the real one by
+ * name.  The dividers for the level it does grant are the overclock's, so the
+ * PLL still ends up where we want it while cpufreq keeps the real number.
+ */
+unsigned int exynos9830_oc_cpucl2_acpm_rate(unsigned long rate_khz);
+
 struct ect_dvfs_domain;
 
 #if IS_ENABLED(CONFIG_EXYNOS9830_OC)

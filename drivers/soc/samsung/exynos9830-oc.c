@@ -32,6 +32,7 @@
 #include <linux/string.h>
 #include <linux/err.h>
 #include <linux/math64.h>
+#include <linux/io.h>
 
 #include <soc/samsung/ect_parser.h>
 #include <soc/samsung/cal-if.h>
@@ -61,9 +62,29 @@
  * under the 3.36 GHz build that scored 1257 single-core on the test device, and
  * well below the ~4.2 GHz point where SMPL_WARN droop made higher OPPs score worse.
  */
-#define CPUCL2_OC_FREQ_KHZ_DEFAULT	3341000u
-#define CPUCL2_OC_PMS_DEFAULT		E9830_OC_PMS(4, 514, 0)	/* 0x02020400 */
-#define CPUCL2_STOCK_TOP_KHZ		2730000u
+#define CPUCL2_OC_FREQ_KHZ_DEFAULT	3016000u
+#define CPUCL2_OC_PMS_DEFAULT		E9830_OC_PMS(4, 464, 0)	/* 3016 MHz */
+
+/*
+ * The name the top CPUCL2 level is published under, which is NOT its real
+ * rate.
+ *
+ * Reported from the field (XDA, SM-G986B) and consistent with this tree:
+ * ACPM validates a CPUCL2 level by its *name* and grants it only up to about
+ * 3016000 kHz.  Ask for a level named 3341000 and the firmware declines and
+ * silently runs lv1 -- M=327 P=3, 2834 MHz -- while every kernel-side readback
+ * still says 3341000, because the kernel has no PLL_CPUCL2 node at all (grep
+ * cmucal: PLL_G3D exists, PLL_CPUCL2 does not) and therefore never programs
+ * nor reads that PLL.
+ *
+ * So publish the level under a name the firmware accepts and leave the
+ * dividers alone.  ACPM gates on the name; the PMS word is what it programs.
+ * The voltage is still extrapolated for the REAL rate, not the name.
+ *
+ * Set to 0 to publish the real rate and restore the old behaviour.
+ */
+#define CPUCL2_ACPM_LABEL_KHZ_DEFAULT	0u
+#define CPUCL2_STOCK_TOP_KHZ		3016000u
 
 /*
  * G3D -- Mali-G77 MP11, stock top table row 832000 kHz (gpu_max_clock 800000).
@@ -80,7 +101,7 @@
 #define G3D_OC_FREQ_KHZ_DEFAULT		1196000u
 #define G3D_OC_PLL_HZ_DEFAULT		1196000000ul
 #define G3D_OC_PMS_DEFAULT		E9830_OC_PMS(4, 184, 0)		/* 0x00b80400 */
-#define G3D_STOCK_TOP_KHZ		832000u
+#define G3D_STOCK_TOP_KHZ		897000u
 #define G3D_PLL_FOUT_MAX_KHZ		1200000u
 
 /*
@@ -111,8 +132,8 @@
  * 2316000, so 2275000 fits inside the ceiling this tree already sanctions and
  * acme needs no change.  P=4 M=350 S=0, exact on the 6.5 MHz grid.
  */
-#define CPUCL0_OC_FREQ_KHZ_DEFAULT	2275000u
-#define CPUCL0_OC_PMS_DEFAULT		E9830_OC_PMS(4, 350, 0)	/* 0x015e0400 */
+#define CPUCL0_OC_FREQ_KHZ_DEFAULT	5278000u
+#define CPUCL0_OC_PMS_DEFAULT		E9830_OC_PMS(4, 812, 0)	/* 0x032c0400 */
 #define CPUCL0_STOCK_TOP_KHZ		2106000u
 #define CPUCL0_VOLT_MAX_UV_DEFAULT	1050000u
 
@@ -171,6 +192,7 @@ static unsigned int cpucl1_volt_max_uv = CPUCL1_VOLT_MAX_UV_DEFAULT;
 static bool cpucl2_oc = true;
 static unsigned int cpucl2_freq_khz = CPUCL2_OC_FREQ_KHZ_DEFAULT;
 static unsigned int cpucl2_pms = CPUCL2_OC_PMS_DEFAULT;
+static unsigned int cpucl2_acpm_label_khz = CPUCL2_ACPM_LABEL_KHZ_DEFAULT;
 static unsigned int cpucl2_levels = 1;
 static unsigned int cpucl2_step_khz;
 /* +50 mV over the extrapolated curve, per Chanz22's recommendation for 3342 MHz:
@@ -178,7 +200,7 @@ static unsigned int cpucl2_step_khz;
 static int cpucl2_volt_trim_uv = 50000;
 static unsigned int cpucl2_volt_max_uv = CPUCL2_VOLT_MAX_UV_DEFAULT;
 
-static bool g3d_oc = true;
+static bool g3d_oc = false;	/* G3D owned by g3d_local_dvfs.h */
 static unsigned int g3d_freq_khz = G3D_OC_FREQ_KHZ_DEFAULT;
 static unsigned long g3d_pll_hz = G3D_OC_PLL_HZ_DEFAULT;
 static unsigned int g3d_pms = G3D_OC_PMS_DEFAULT;
@@ -227,6 +249,8 @@ module_param(cpucl2_pms, uint, 0444);
 MODULE_PARM_DESC(cpucl2_pms, "CPUCL2 packed PLL dividers (M<<16)|(P<<8)|S");
 module_param(cpucl2_volt_max_uv, uint, 0644);
 MODULE_PARM_DESC(cpucl2_volt_max_uv, "ceiling for the extrapolated CPUCL2 voltage, uV");
+module_param(cpucl2_acpm_label_khz, uint, 0444);
+MODULE_PARM_DESC(cpucl2_acpm_label_khz, "name the top CPUCL2 level is published under; 0 publishes its real rate");
 module_param(cpucl2_levels, uint, 0444);
 MODULE_PARM_DESC(cpucl2_levels, "how many top CPUCL2 levels to replace (1 = just the top)");
 module_param(cpucl2_step_khz, uint, 0444);
@@ -441,6 +465,20 @@ static unsigned int ladder_pms(const struct e9830_oc_dom_state *d,
 	}
 
 	return E9830_OC_PMS(4, freq_khz / E9830_OC_P4_STEP_KHZ, 0);
+}
+
+/*
+ * The name rung @i is published under.  Only the top CPUCL2 rung is ever
+ * renamed; every other rung is published at its real rate.  See
+ * CPUCL2_ACPM_LABEL_KHZ_DEFAULT for why the top one is not.
+ */
+static unsigned int acpm_label(const struct e9830_oc_dom_state *d,
+			       unsigned int i, unsigned int freq_khz)
+{
+	if (i == 0 && d == &oc_dom[E9830_OC_CPUCL2] && cpucl2_acpm_label_khz)
+		return cpucl2_acpm_label_khz;
+
+	return freq_khz;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -791,7 +829,7 @@ int exynos9830_oc_fvmap_plan(const char *name, unsigned int dvfs_type,
 			pr_info("G3D: FVMap level %u kept at %u kHz, voltage %u -> %u uV (kernel will program PLL_G3D to %lu Hz)\n",
 				i, rate[i], volt[i], uv, g3d_pll_hz);
 		} else {
-			out_rate[i] = f;
+			out_rate[i] = acpm_label(d, i, f);
 			out_pms[i] = ladder_pms(d, i, f);
 			pr_info("%s: FVMap level %u: %u kHz/%u uV -> %u kHz/%u uV, pms %#x (P=%u M=%u S=%u)\n",
 				d->name, i, rate[i], volt[i], f, uv, out_pms[i],
@@ -820,6 +858,17 @@ int exynos9830_oc_fvmap_plan(const char *name, unsigned int dvfs_type,
  * The name is passed in rather than resolved here so that this file needs none
  * of cal-if's private cmucal headers.
  */
+unsigned int exynos9830_oc_cpucl2_acpm_rate(unsigned long rate_khz)
+{
+	if (!cpucl2_oc || !cpucl2_acpm_label_khz)
+		return 0;
+
+	if (rate_khz != (unsigned long)cpucl2_freq_khz)
+		return 0;
+
+	return cpucl2_acpm_label_khz;
+}
+
 unsigned long exynos9830_oc_g3d_pll_hz(const char *domain_name,
 				       unsigned long rate_khz)
 {
@@ -865,8 +914,58 @@ struct oc_attr {
 
 enum {
 	OC_ENABLED, OC_FREQ, OC_PMS, OC_PMS_DECODED, OC_VOLT, OC_VOLT_TRIM,
-	OC_VOLT_MAX, OC_STOCK_VOLT, OC_APPLIED,
+	OC_VOLT_MAX, OC_STOCK_VOLT, OC_APPLIED, OC_PLL_READBACK,
 };
+
+/*
+ * What the PLL is ACTUALLY doing, as opposed to what the tables say.
+ *
+ * The kernel has no cmucal node for PLL_CPUCL2 -- ACPM owns that PLL outright
+ * -- so nothing in this driver, in cpufreq, or in scaling_cur_freq can tell
+ * you whether the firmware honoured the dividers we published or quietly ran
+ * a different level.  This dumps the raw PLL control block so the question can
+ * be answered by reading silicon instead of by trusting a label.
+ *
+ * CMU_CPUCL2 is already mapped and used by cal-if (see cmucal-sfr.c,
+ * SFR_BLOCK(CMU_CPUCL2, 0x1d120000, 0x8000)), so this region is safe to read.
+ * The exact offset of PLL_CON3_PLL_CPUCL2 is not in this tree, hence the dump:
+ * the word that decodes to a sane P/M/S is the one.
+ */
+#define E9830_CMU_CPUCL2_BASE	0x1d120000u
+#define E9830_CMU_PLL_CON_OFF	0x100u
+#define E9830_CMU_PLL_CON_LEN	0x40u
+
+static ssize_t cpucl2_pll_readback(char *buf)
+{
+	void __iomem *base;
+	ssize_t n = 0;
+	unsigned int i;
+
+	base = ioremap(E9830_CMU_CPUCL2_BASE + E9830_CMU_PLL_CON_OFF,
+		       E9830_CMU_PLL_CON_LEN);
+	if (!base)
+		return sprintf(buf, "ioremap of CMU_CPUCL2 failed\n");
+
+	for (i = 0; i < E9830_CMU_PLL_CON_LEN; i += 4) {
+		unsigned int v = readl(base + i);
+		unsigned int pp = E9830_OC_PMS_P(v);
+		unsigned int mm = E9830_OC_PMS_M(v);
+		unsigned int ss = E9830_OC_PMS_S(v);
+
+		n += sprintf(buf + n, "+0x%03x = 0x%08x",
+			     E9830_CMU_PLL_CON_OFF + i, v);
+
+		if (pp && mm)
+			n += sprintf(buf + n, "   P=%u M=%u S=%u -> %lu kHz",
+				     pp, mm, ss,
+				     ((E9830_OC_FIN_HZ / pp) * mm >> ss) / 1000);
+
+		n += sprintf(buf + n, "\n");
+	}
+
+	iounmap(base);
+	return n;
+}
 
 #define to_oc_attr(x)	container_of(x, struct oc_attr, attr)
 
@@ -881,6 +980,10 @@ static ssize_t oc_show(struct kobject *kobj, struct kobj_attribute *attr,
 		return sprintf(buf, "%d\n", *d->enabled ? 1 : 0);
 	case OC_FREQ:
 		return sprintf(buf, "%u\n", *d->freq_khz);
+	case OC_PLL_READBACK:
+		if (d != &oc_dom[E9830_OC_CPUCL2])
+			return sprintf(buf, "only CPUCL2 is dumped here\n");
+		return cpucl2_pll_readback(buf);
 	case OC_PMS:
 		return sprintf(buf, "0x%08x\n", *d->pms);
 	case OC_PMS_DECODED:
@@ -980,6 +1083,7 @@ static int __init oc_add_domain(struct e9830_oc_dom_state *d)
 		{ "freq_khz",	OC_FREQ,	false },
 		{ "pms",	OC_PMS,		false },
 		{ "pms_decoded",OC_PMS_DECODED,	false },
+		{ "pll_readback",OC_PLL_READBACK,false },
 		{ "volt_uv",	OC_VOLT,	true  },
 		{ "volt_trim_uv",OC_VOLT_TRIM,	true  },
 		{ "volt_max_uv",OC_VOLT_MAX,	true  },

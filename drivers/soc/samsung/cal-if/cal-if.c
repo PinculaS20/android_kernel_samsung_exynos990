@@ -3,6 +3,7 @@
 #include <soc/samsung/ect_parser.h>
 #include <soc/samsung/cal-if.h>
 #include <soc/samsung/exynos9830-oc.h>
+#include <soc/samsung/g3d_local_dvfs.h>
 #ifdef CONFIG_EXYNOS9820_BTS
 #include <soc/samsung/bts.h>
 #endif
@@ -66,45 +67,63 @@ int cal_dfs_set_rate(unsigned int id, unsigned long rate)
 	int ret;
 
 	if (IS_ACPM_VCLK(id)) {
-#if IS_ENABLED(CONFIG_EXYNOS9830_OC)
 		/*
-		 * G3D overclock, g3d_mode=1: ask the firmware for a rate that
-		 * really is in its FVMap -- which is what makes it apply the
-		 * overclock voltage patched into that level -- and then move
-		 * PLL_G3D ourselves.  PLL_G3D is a real cmucal node with a real
-		 * spec, so this needs nothing the firmware has to agree to.
+		 * G3D overclock (local DVFS, after Leonardo / Leod2c11).
+		 *
+		 * Ask the firmware for G3D_LOCAL_OC_BASE_CLOCK_KHZ -- a real ECT
+		 * level that nothing here modifies -- so the request always
+		 * succeeds and the rail gets a real voltage for it.  Then move
+		 * PLL_G3D ourselves to the higher rate underneath it.
+		 *
+		 * This tree used to ask the firmware for the overclocked rate
+		 * itself, which only works if the FVMap patch landed.  When it did
+		 * not, the set failed and the GPU never came up at all.
 		 *
 		 * vrate is fixed up afterwards so devfreq, the governor and the
-		 * thermal cooling device report the frequency actually running
-		 * rather than the base OPP.
+		 * thermal cooling device report the rate actually running.
 		 */
-		vclk = cmucal_get_node(id);
-		if (vclk) {
-			unsigned long pll_hz =
-				exynos9830_oc_g3d_pll_hz(vclk->name, rate);
+		if (g3d_local_is_g3d_id(id) && g3d_local_is_oc_freq(rate)) {
+			unsigned long pll_hz = g3d_local_get_pll_hz(rate);
+			int margin_uv = g3d_local_get_margin_uv(rate);
 
-			if (pll_hz) {
-				ret = exynos_acpm_set_rate(GET_IDX(id),
-						exynos9830_oc_g3d_base_khz());
-				if (ret) {
-					pr_err("cal-if: G3D OC: base %lu kHz refused (%d)\n",
-					       exynos9830_oc_g3d_base_khz(), ret);
-					return ret;
-				}
-
+			ret = exynos_acpm_set_rate(GET_IDX(id),
+						   G3D_LOCAL_OC_BASE_CLOCK_KHZ);
+			if (!ret) {
+				exynos_acpm_set_volt_margin(id, margin_uv);
 				ret = vclk_set_rate(PLL_G3D, pll_hz);
-				if (ret) {
-					pr_err("cal-if: G3D OC: PLL_G3D %lu Hz refused (%d)\n",
-					       pll_hz, ret);
-					return ret;
+			}
+			if (!ret) {
+				vclk = cmucal_get_node(id);
+				if (vclk)
+					vclk->vrate = (unsigned int)rate;
+			}
+			return ret;
+		}
+
+		/*
+		 * CPUCL2 above ACPM's name gate.  The firmware validates a level
+		 * by the rate it is published under and silently runs a lower one
+		 * if that rate is too high, so ask it for a rate it accepts.  The
+		 * dividers on that level are the overclock's, which is what the
+		 * PLL actually gets; cpufreq keeps the real number so
+		 * scaling_cur_freq and every monitor report it.
+		 */
+		if ((id & 0xFFFF) == E9830_OC_ACPM_CPUCL2) {
+			unsigned int acpm_rate =
+				exynos9830_oc_cpucl2_acpm_rate(rate);
+
+			if (acpm_rate) {
+				ret = exynos_acpm_set_rate(GET_IDX(id),
+							   acpm_rate);
+				if (!ret) {
+					vclk = cmucal_get_node(id);
+					if (vclk)
+						vclk->vrate = (unsigned int)rate;
 				}
-
-				vclk->vrate = (unsigned int)rate;
-
-				return 0;
+				return ret;
 			}
 		}
-#endif
+
 		if (cal_check_hiu_dvfs_id && cal_check_hiu_dvfs_id(id))
 			ret = exynos_hiu_set_freq(id, rate);
 		else

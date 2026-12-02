@@ -27,15 +27,11 @@
 		#cooling-cells = <2>; /* min followed by max */
 		governor = "interactive";
 		interactive_info = <377000 94 0>;
-		gpu_dvfs_table_size = <13 8>; /*<row col>*/
+		gpu_dvfs_table_size = <9 8>; /*<row col>*/
 		/*  8 columns      freq  down   up  stay  mif   little  middle   big  */
 		gpu_dvfs_table = <
-			1050000  80       100      5        2730000  1300000  1690000  1794000
-			990000   78       100      5        2730000  1300000  1404000  1690000
-			950000   78       100      5        2730000  1300000  1404000  1690000
-			936000   78       100      5        2730000  1300000  1404000  1690000
-			897000   78       100      5        2730000  1300000  1404000  1690000
-			832000   78       100      5        2730000  1300000  1404000  1690000
+			1196000  80       100      5        2730000  1300000  1690000  1794000
+			884000   78       100      5        2730000  1300000  1404000  1690000
 			800000   78       100      5        2730000  1300000  0        1690000
 			702000   78       90       5        2535000  1300000  0        0
 			572000   78       90       1        2028000  1300000  0        0
@@ -64,8 +60,8 @@
 		gpu_pmqos_cpu_cluster_num = <3>;
 		gpu_pmu_status_reg_offset = <0x2204>;
 		gpu_pmu_status_local_pwr_mask = <0x1>; /*0x1 << 0*/
-		gpu_max_clock = <1050000>;
-		gpu_max_clock_limit = <1050000>;
+		gpu_max_clock = <1196000>;
+		gpu_max_clock_limit = <1196000>;
 		gpu_min_clock = <156000>;
 		gpu_dvfs_start_clock = <0x3f7a0>;
 		gpu_dvfs_bl_config_clock = <156000>;

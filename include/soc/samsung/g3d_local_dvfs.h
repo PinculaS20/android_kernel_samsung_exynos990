@@ -44,7 +44,7 @@
 #include <linux/types.h>
 
 #define G3D_LOCAL_ACPM_IDX		10
-#define G3D_LOCAL_MAX_CLOCK_KHZ		1050000
+#define G3D_LOCAL_MAX_CLOCK_KHZ		1196000
 #define G3D_LOCAL_MIN_CLOCK_KHZ		156000
 #define G3D_LOCAL_BOOT_CLOCK_KHZ	260000
 
@@ -98,12 +98,8 @@
 #define G3D_LOCAL_897_VOLT_UV		737500
 
 static const unsigned int g3d_local_freq_table[] = {
-	1050000,
-	990000,
-	950000,
-	936000,
-	897000,
-	832000,
+	1196000,	/* ECT lv0, renamed; ACPM programs P=4 M=184 */
+	884000,		/* ECT lv1, renamed below 897 so ACPM picks lv0 */
 	800000,
 	702000,
 	572000,
@@ -113,12 +109,8 @@ static const unsigned int g3d_local_freq_table[] = {
 	156000,
 };
 static const unsigned int g3d_local_volt_table[] = {
-	G3D_LOCAL_1050_VOLT_UV,
-	G3D_LOCAL_990_VOLT_UV,
-	G3D_LOCAL_950_VOLT_UV,
-	G3D_LOCAL_936_VOLT_UV,
-	G3D_LOCAL_897_VOLT_UV,
-	900000,
+	868750,
+	800000,
 	887500,
 	850000,
 	812500,
@@ -132,12 +124,16 @@ static inline bool g3d_local_is_g3d_id(unsigned int cal_id)
 	return (cal_id & 0xFFFF) == G3D_LOCAL_ACPM_IDX;
 }
 
+/*
+ * ACPM-native mode: the kernel must NOT program PLL_G3D.  ACPM owns that PLL
+ * and reprograms it on its own DVFS and idle transitions, which is the likely
+ * reason the kernel-programs-the-PLL path left the GPU near its floor.  The
+ * overclock lives in the renamed ECT levels instead, so no rate is
+ * special-cased here and cal-if takes its ordinary ACPM path for all of them.
+ */
 static inline bool g3d_local_is_oc_freq(unsigned long khz)
 {
-	return khz == G3D_LOCAL_1050_CLOCK_KHZ ||
-	       khz == G3D_LOCAL_990_CLOCK_KHZ ||
-	       khz == G3D_LOCAL_950_CLOCK_KHZ ||
-	       khz == G3D_LOCAL_936_CLOCK_KHZ;
+	return false;
 }
 
 static inline unsigned long g3d_local_get_pll_hz(unsigned long khz)

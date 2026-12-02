@@ -150,7 +150,7 @@
 #define CPUCL2_VOLT_MAX_UV_DEFAULT	1100000u
 /* Raised for 1144000: the stock curve's extrapolation wants more than the old
  * 968750 ceiling at this rate, and a clamp there would be an undervolt. */
-#define G3D_VOLT_MAX_UV_DEFAULT		1025000u
+#define G3D_VOLT_MAX_UV_DEFAULT		868750u
 
 /* Fallback slope if the live curve cannot be differentiated (one level, or a
  * non-monotonic table).  Expressed in nV per kHz to stay in integers:
@@ -200,12 +200,12 @@ static unsigned int cpucl2_step_khz;
 static int cpucl2_volt_trim_uv = 50000;
 static unsigned int cpucl2_volt_max_uv = CPUCL2_VOLT_MAX_UV_DEFAULT;
 
-static bool g3d_oc = false;	/* G3D owned by g3d_local_dvfs.h */
+static bool g3d_oc = true;	/* ACPM-native: renamed ECT lv0/lv1 */
 static unsigned int g3d_freq_khz = G3D_OC_FREQ_KHZ_DEFAULT;
 static unsigned long g3d_pll_hz = G3D_OC_PLL_HZ_DEFAULT;
 static unsigned int g3d_pms = G3D_OC_PMS_DEFAULT;
-static unsigned int g3d_levels = 1;
-static unsigned int g3d_step_khz;
+static unsigned int g3d_levels = 2;
+static unsigned int g3d_step_khz = 312000;	/* 1196000 -> 884000 */
 /* Same +25 mV margin as the newly overclocked CPU clusters carry. */
 static int g3d_volt_trim_uv = 25000;
 static unsigned int g3d_volt_max_uv = G3D_VOLT_MAX_UV_DEFAULT;
@@ -223,7 +223,7 @@ static unsigned int g3d_volt_max_uv = G3D_VOLT_MAX_UV_DEFAULT;
  *      unverified, because PLL_G3D is a real cmucal node with a real spec.
  *      This is the default for that reason.
  */
-static unsigned int g3d_mode = 1;
+static unsigned int g3d_mode = 0;	/* 0 = ACPM programs PLL_G3D */
 
 module_param(cpucl0_oc, bool, 0444);
 MODULE_PARM_DESC(cpucl0_oc, "enable the CPUCL0 (Cortex-A55) overclock");
